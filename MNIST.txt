@@ -1,0 +1,202 @@
+#CA
+import subprocess
+
+CA_KEY = "ca.key"
+CA_CERT = "ca.crt"
+
+def run(cmd):
+    return subprocess.run(cmd, check = True)
+
+def SelfSign(CA_KEY, CA_CERT):
+    run(["openssl", "genrsa", "-out", CA_KEY, "4096"])
+    run(["openssl", "req", "-x509", "-new", "-nodes", "-key", CA_KEY, "-sha256",
+         "-days", "3650", "-subj", "/C=IN/ST=TN/L=Coimbatore/O=PSG/CN=CA",
+         "-out", CA_CERT])
+    
+def CreateKeyAndCSR(key_file, csr_file, subj):
+    run(["openssl", "genrsa", "-out", key_file, "2048"])
+    run(["openssl", "req", "-new", "-key", key_file, "-out", csr_file,
+         "-subj", subj])
+    
+def SignCSR(csr_file, crt_file, CA_KEY, CA_CERT):
+    run(["openssl", "x509", "-req",
+         "-in", csr_file,
+         "-CA", CA_CERT,
+         "-CAkey", CA_KEY,
+         "-CAcreateserial",
+         "-out", crt_file,
+         "-days", "365"])
+    
+SelfSign(CA_KEY, CA_CERT)
+
+CreateKeyAndCSR("server.key", "server.csr", "/C=IN/ST=TN/L=Coimbatore/O=PSG/CN=Server")
+SignCSR("server.csr", "server.crt", CA_KEY, CA_CERT)
+
+CreateKeyAndCSR("client.key", "client.csr", "/C=IN/ST=TN/L=Coimbatore/O=PSG/CN=Client")
+SignCSR("client.csr", "client.crt", CA_KEY, CA_CERT)
+
+#Server
+import ssl
+import socket
+import subprocess, os
+
+HOST = "127.0.0.1"
+PORT = 12345
+
+SERVER_KEY = "server.key"
+SERVER_CERT = "server.crt"
+CA_CERT = "ca.crt"
+CLIENT_PUB = "client_pub.pem"
+
+def run(cmd): 
+    return subprocess.run(cmd, check=True, capture_output=True)
+
+if not os.path.exists("client_pub.pem"):
+    run(["openssl", "rsa", "-in", "client.key", "-pubout", "-out", "client_pub.pem"])
+
+def rsa_decrypt(ciphertext: bytes) -> str:
+    with open("cipher.bin", "wb") as f: 
+        f.write(ciphertext)
+    return run(["openssl", "rsautl", "-decrypt", "-inkey", SERVER_KEY, "-in", "cipher.bin"]).stdout.decode()
+
+def rsa_encrypt(plaintext: str) -> bytes:
+    with open("plain.txt", "wb") as f: 
+        f.write(plaintext.encode())
+    return run(["openssl", "rsautl", "-encrypt", "-pubin", "-inkey", CLIENT_PUB, "-in", "plain.txt"]).stdout
+
+
+context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+context.load_cert_chain(certfile = SERVER_CERT, keyfile = SERVER_KEY)
+context.load_verify_locations(cafile = CA_CERT)
+context.verify_mode = ssl.CERT_REQUIRED
+
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    sock.bind((HOST, PORT))
+    sock.listen(5)
+    print("[Server] Listening...")
+    
+    with context.wrap_socket(sock, server_side=True) as ssock:
+        conn, addr = ssock.accept()
+        print(f"[Server] Connection from {addr}")
+        
+        while True:
+            try:
+                data = conn.recv(4096)
+                if not data: break
+                message = rsa_decrypt(data)
+                print(f"[Server] Received (decrypted): {message}")
+                
+                reply = input("[Server] Reply: ")
+                conn.sendall(rsa_encrypt(reply))
+                
+            except(ConnectionResetError, KeyboardInterrupt):
+                print("[Server] Connection closed.")
+                break
+            
+        conn.close()
+
+#Client
+import ssl
+import socket
+import subprocess, os
+
+HOST = "127.0.0.1"
+PORT = 12345
+
+CLIENT_KEY = "client.key"
+CLIENT_CERT = "client.crt"
+CA_CERT = "ca.crt"
+SERVER_PUB = "server_pub.pem"
+
+def run(cmd): return subprocess.run(cmd, check=True, capture_output=True)
+
+if not os.path.exists("server_pub.pem"):
+    run(["openssl", "rsa", "-in", "server.key", "-pubout", "-out", "server_pub.pem"])
+
+def rsa_encrypt(plaintext: str) -> bytes:
+    with open("plain.txt", "wb") as f: f.write(plaintext.encode())
+    return run(["openssl", "rsautl", "-encrypt", "-pubin", "-inkey", SERVER_PUB, "-in", "plain.txt"]).stdout
+
+def rsa_decrypt(ciphertext: bytes) -> str:
+    with open("cipher.bin", "wb") as f: f.write(ciphertext)
+    return run(["openssl", "rsautl", "-decrypt", "-inkey", CLIENT_KEY, "-in", "cipher.bin"]).stdout.decode()
+
+context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile = CA_CERT)
+context.load_cert_chain(certfile=CLIENT_CERT, keyfile=CLIENT_KEY)
+
+with socket.create_connection((HOST, PORT)) as sock:
+    with context.wrap_socket(sock, server_hostname='Server') as ssock:
+        try:
+            while True:
+                msg = input("[Client] Message: ")
+                if not msg: break
+                ssock.sendall(rsa_encrypt(msg))
+
+                data = ssock.recv(4096)
+                if not data: break
+                print(f"[Client] Received (decrypted): {rsa_decrypt(data)}")
+        except KeyboardInterrupt:
+            print("[Client] Connection closed.")
+
+#AES CBC Helper
+import subprocess
+import os
+
+AES_KEY_FILE = "aes.key"
+
+# Generate 256-bit AES key if it doesn't exist
+if not os.path.exists(AES_KEY_FILE):
+    run = lambda cmd: subprocess.run(cmd, check=True, capture_output=True)
+    run(["openssl", "rand", "-out", AES_KEY_FILE, "32"])  # 32 bytes = 256-bit key
+
+def run(cmd):
+    return subprocess.run(cmd, check=True, capture_output=True)
+
+def aes_encrypt(plaintext: str) -> bytes:
+    """Encrypt plaintext using AES-256-CBC"""
+    with open("plain.txt", "wb") as f:
+        f.write(plaintext.encode())
+    run(["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-salt",
+         "-in", "plain.txt", "-out", "cipher.bin",
+         "-pass", f"file:{AES_KEY_FILE}"])
+    with open("cipher.bin", "rb") as f:
+        return f.read()
+
+def aes_decrypt(ciphertext: bytes) -> str:
+    """Decrypt ciphertext using AES-256-CBC"""
+    with open("cipher.bin", "wb") as f:
+        f.write(ciphertext)
+    run(["openssl", "enc", "-aes-256-cbc", "-d", "-pbkdf2",
+         "-in", "cipher.bin", "-out", "plain.txt",
+         "-pass", f"file:{AES_KEY_FILE}"])
+    with open("plain.txt", "rb") as f:
+        return f.read().decode()
+
+#AES EBC Helper
+import subprocess
+import os
+
+AES_KEY_FILE = "aes.key"
+
+# Generate AES key if missing
+if not os.path.exists(AES_KEY_FILE):
+    run = lambda cmd: subprocess.run(cmd, check=True, capture_output=True)
+    run(["openssl", "rand", "-out", AES_KEY_FILE, "32"])  # 256-bit key
+
+def run(cmd):
+    return subprocess.run(cmd, check=True, capture_output=True)
+
+def aes_encrypt_ecb(plaintext: str) -> bytes:
+    """Encrypt plaintext using AES-256-ECB"""
+    with open("plain.txt", "wb") as f: f.write(plaintext.encode())
+    run(["openssl", "enc", "-aes-256-ecb", "-pbkdf2", "-in", "plain.txt",
+         "-out", "cipher.bin", "-pass", f"file:{AES_KEY_FILE}"])
+    with open("cipher.bin", "rb") as f: return f.read()
+
+def aes_decrypt_ecb(ciphertext: bytes) -> str:
+    """Decrypt ciphertext using AES-256-ECB"""
+    with open("cipher.bin", "wb") as f: f.write(ciphertext)
+    run(["openssl", "enc", "-aes-256-ecb", "-d", "-pbkdf2",
+         "-in", "cipher.bin", "-out", "plain.txt",
+         "-pass", f"file:{AES_KEY_FILE}"])
+    with open("plain.txt", "rb") as f: return f.read().decode()

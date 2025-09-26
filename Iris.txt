@@ -1,0 +1,107 @@
+#CA
+import subprocess
+
+CA_KEY = "ca.key"
+CA_CERT = "ca.crt"
+
+def run(cmd):
+    return subprocess.run(cmd, check = True)
+
+def SelfSign(CA_KEY, CA_CERT):
+    run(["openssl", "genrsa", "-out", CA_KEY, "4096"])
+    run(["openssl", "req", "-x509", "-new", "-nodes", "-key", CA_KEY, "-sha256",
+         "-days", "3650", "-subj", "/C=IN/ST=TN/L=Coimbatore/O=PSG/CN=CA",
+         "-out", CA_CERT])
+    
+def CreateKeyAndCSR(key_file, csr_file, subj):
+    run(["openssl", "genrsa", "-out", key_file, "2048"])
+    run(["openssl", "req", "-new", "-key", key_file, "-out", csr_file,
+         "-subj", subj])
+    
+def SignCSR(csr_file, crt_file, CA_KEY, CA_CERT):
+    run(["openssl", "x509", "-req",
+         "-in", csr_file,
+         "-CA", CA_CERT,
+         "-CAkey", CA_KEY,
+         "-CAcreateserial",
+         "-out", crt_file,
+         "-days", "365"])
+    
+SelfSign(CA_KEY, CA_CERT)
+
+CreateKeyAndCSR("server.key", "server.csr", "/C=IN/ST=TN/L=Coimbatore/O=PSG/CN=Server")
+SignCSR("server.csr", "server.crt", CA_KEY, CA_CERT)
+
+CreateKeyAndCSR("client.key", "client.csr", "/C=IN/ST=TN/L=Coimbatore/O=PSG/CN=Client")
+SignCSR("client.csr", "client.crt", CA_KEY, CA_CERT)
+
+#Server
+import ssl
+import socket
+
+HOST = "127.0.0.1"
+PORT = 12345
+
+SERVER_KEY = "server.key"
+SERVER_CERT = "server.crt"
+CA_CERT = "ca.crt"
+
+context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+context.load_cert_chain(certfile = SERVER_CERT, keyfile = SERVER_KEY)
+context.load_verify_locations(cafile = CA_CERT)
+context.verify_mode = ssl.CERT_REQUIRED
+
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    sock.bind((HOST, PORT))
+    sock.listen(5)
+    print("[Server] Listening...")
+    
+    with context.wrap_socket(sock, server_side=True) as ssock:
+        conn, addr = ssock.accept()
+        print(f"[Server] Connection from {addr}")
+        
+        while True:
+            try:
+                data = conn.recv(1024)
+                if not data:
+                    break
+                print(f"[Server] Received: {data.decode()}")
+                
+                reply = input("[Server] Reply: ").encode()
+                conn.sendall(reply)
+                
+            except(ConnectionResetError, KeyboardInterrupt):
+                print("[Server] Connection closed.")
+                break
+            
+        conn.close()
+
+#Client
+import ssl
+import socket
+
+HOST = "127.0.0.1"
+PORT = 12345
+
+CLIENT_KEY = "client.key"
+CLIENT_CERT = "client.crt"
+CA_CERT = "ca.crt"
+
+context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile = CA_CERT)
+context.load_cert_chain(certfile=CLIENT_CERT, keyfile=CLIENT_KEY)
+
+with socket.create_connection((HOST, PORT)) as sock:
+    with context.wrap_socket(sock, server_hostname='Server') as ssock:
+        try:
+            while True:
+                msg = input("[Client] Message: ").encode()
+                if not msg:
+                    break
+                ssock.sendall(msg)
+
+                data = ssock.recv(1024)
+                if not data:
+                    break
+                print(f"[Client] Received: {data.decode()}")
+        except KeyboardInterrupt:
+            print("[Client] Connection closed.")
